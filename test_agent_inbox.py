@@ -1,0 +1,163 @@
+import asyncio
+from contextlib import asynccontextmanager
+import os
+from pathlib import Path
+import re
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+from mcp import ClientSession, StdioServerParameters, stdio_client
+from mcp.client.streamable_http import streamable_http_client
+from mcp.types import TextContent
+
+try:
+    from httpx2 import AsyncClient
+except ImportError:
+    from httpx import AsyncClient
+
+SERVER = Path(__file__).with_name("agent_inbox.py")
+TEST_TOKEN = "test-inbox-token"
+
+
+@asynccontextmanager
+async def inbox(agent: str, db_path: Path):
+    server = StdioServerParameters(
+        command=sys.executable,
+        args=[str(SERVER)],
+        env={"AGENT_NAME": agent, "INBOX_DB": str(db_path)},
+    )
+    async with stdio_client(server) as (reader, writer):
+        async with ClientSession(reader, writer) as session:
+            await session.initialize()
+            yield session
+
+
+@asynccontextmanager
+async def http_server(db_path: Path):
+    server = await asyncio.create_subprocess_exec(
+        sys.executable, str(SERVER), "--http", "--host", "127.0.0.1", "--port", "0",
+        "--token", TEST_TOKEN,
+        env={**os.environ, "INBOX_DB": str(db_path)},
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        assert server.stderr is not None
+        async with asyncio.timeout(10):
+            startup = []
+            while line := await server.stderr.readline():
+                startup.append(line.decode(errors="replace"))
+                if match := re.search(r"Uvicorn running on (http://127\.0\.0\.1:\d+)", startup[-1]):
+                    url = f"{match[1]}/mcp"
+                    break
+            else:
+                raise RuntimeError(f"Inbox HTTP server failed to start:\n{''.join(startup)}")
+        yield url
+    finally:
+        if server.returncode is None:
+            server.terminate()
+        await server.communicate()
+
+
+@asynccontextmanager
+async def http_inbox(url: str, *, agent: str | None = None, token: str | None = TEST_TOKEN):
+    headers = {}
+    if agent is not None:
+        headers["X-Agent-Name"] = agent
+    if token is not None:
+        headers["Authorization"] = f"Bearer {token}"
+    async with AsyncClient(headers=headers, trust_env=False, timeout=10) as client:
+        async with streamable_http_client(url, http_client=client) as streams:
+            async with ClientSession(streams[0], streams[1]) as session:
+                await session.initialize()
+                yield session
+
+
+class InboxTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        folder = self.enterContext(TemporaryDirectory())
+        self.db_path = Path(folder) / "inbox.db"
+
+    async def call(self, session, tool, *, expect_error=False, **arguments):
+        result = await session.call_tool(tool, arguments)
+        self.assertEqual(result.model_dump(by_alias=True)["isError"], expect_error, result.content)
+        return "\n".join(item.text for item in result.content if isinstance(item, TextContent))
+
+    async def test_helper_registers_then_waits_for_a_message(self):
+        async with inbox("lead", self.db_path) as lead, inbox("helper", self.db_path) as helper:
+            joined = await asyncio.wait_for(
+                self.call(lead, "join", description="Lead repo.", role="lead", timeout_seconds=10), 1
+            )
+            self.assertIn("Joined as `lead` (lead)", joined)
+
+            async with asyncio.TaskGroup() as tasks:
+                setup = tasks.create_task(
+                    self.call(helper, "join", description="Helper repo.", role="helper", timeout_seconds=10)
+                )
+                async with asyncio.timeout(5):
+                    while "helper [online]: Helper repo." not in await self.call(lead, "list_agents"):
+                        await asyncio.sleep(0.05)
+
+                self.assertFalse(setup.done(), "Helper returned before receiving a message")
+                await self.call(lead, "send_message", to="helper", subject="Question", body="Which API?")
+                self.assertIn("Subject: Question\n\nWhich API?", await asyncio.wait_for(setup, 5))
+
+            self.assertEqual(await self.call(helper, "read_inbox"), "No new messages.")
+            await self.call(lead, "send_message", to="helper", subject="DONE", body="All set.")
+            result = await asyncio.wait_for(self.call(helper, "wait_for_message"), 5)
+            self.assertIn("Subject: DONE\n\nAll set.", result)
+
+    async def test_timeout_tells_helper_to_keep_waiting(self):
+        async with inbox("helper", self.db_path) as helper:
+            result = await asyncio.wait_for(
+                self.call(helper, "join", description="Helper repo.", timeout_seconds=1), 5
+            )
+            self.assertIn("No message after 1s.", result)
+            self.assertIn("call wait_for_message again", result)
+            self.assertIn("subject DONE", result)
+
+    async def test_http_identity_and_authentication(self):
+        async with http_server(self.db_path) as url:
+            async with http_inbox(f"{url}?agent=query", agent="header") as session:
+                self.assertIn("You are 'header'.", await self.call(session, "whoami"))
+            async with http_inbox(f"{url}?agent=query") as session:
+                self.assertIn("You are 'query'.", await self.call(session, "whoami"))
+            async with http_inbox(url) as session:
+                await self.call(session, "whoami", expect_error=True)
+
+            for token in (None, "wrong-token"):
+                with self.subTest(token=token):
+                    async with http_inbox(url, agent="header", token=token) as session:
+                        await self.call(
+                            session, "send_message", expect_error=True,
+                            to="query", subject="Unauthorized", body="This must not be delivered.",
+                        )
+            async with http_inbox(url, agent="query") as session:
+                self.assertEqual(await self.call(session, "read_inbox"), "No new messages.")
+
+    async def test_http_message_isolation_unread_state_and_reply_history(self):
+        async with (
+            http_server(self.db_path) as url,
+            http_inbox(url, agent="lead") as lead,
+            http_inbox(url, agent="helper") as helper,
+            http_inbox(url, agent="observer") as observer,
+        ):
+            sent = await self.call(lead, "send_message", to="helper", subject="Question", body="Which API?")
+            message_id = int(sent.split("#", 1)[1].split()[0])
+            self.assertEqual(await self.call(lead, "read_inbox"), "No new messages.")
+            self.assertEqual(await self.call(observer, "read_inbox"), "No new messages.")
+
+            peek = await self.call(helper, "read_inbox", mark_read=False)
+            self.assertIn(f"#{message_id} from lead", peek)
+            self.assertIn("Subject: Question\n\nWhich API?", peek)
+            self.assertEqual(await self.call(helper, "read_inbox"), peek)
+            self.assertEqual(await self.call(helper, "read_inbox"), "No new messages.")
+
+            await self.call(helper, "send_message", to="lead", subject="Answer", body="API v2", reply_to=message_id)
+            answer = await self.call(lead, "read_inbox")
+            self.assertIn(f"(reply to #{message_id})\nSubject: Answer\n\nAPI v2", answer)
+            for participant in (lead, helper):
+                self.assertEqual(await self.call(participant, "thread_history"), f"{peek}\n\n---\n\n{answer}")
+                self.assertEqual(await self.call(participant, "thread_history", limit=1), answer)
+            self.assertEqual(await self.call(observer, "thread_history"), "No new messages.")

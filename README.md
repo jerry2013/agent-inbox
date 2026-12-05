@@ -11,6 +11,8 @@ tar xzf agent-inbox.tar.gz && cd agent-inbox
 
 You need Docker Desktop with WSL integration turned on, or any Docker you can run from your shell.
 
+If you already have the server running, rerun `./install.sh` to rebuild it without deleting messages.
+
 ## Connect each repo
 
 Add a `.mcp.json` at the root of each repo (the format the Copilot agent reads directly; not `.vscode/mcp.json`), with a unique `X-Agent-Name` per repo:
@@ -36,9 +38,14 @@ Add a `.mcp.json` at the root of each repo (the format the Copilot agent reads d
 
 ## Use it
 
-1. In each helper repo's chat: **"Join the agent inbox and set yourself up."**
-   The agent describes its repo, registers itself, and starts listening for messages.
-2. In the lead repo's chat: **"Here's the problem: … Consult the other agents to solve it."**
+There are two roles:
+
+- **Lead**: owns the problem, asks other agents questions, coordinates fixes, and sends `DONE` at the end.
+- **Helper**: answers questions and makes changes in its own repo until it receives `DONE`.
+
+1. In each helper repo's chat: **"Join the agent inbox as helper."**
+   The agent describes its repo, registers itself, and waits for messages in the same tool call. After each message or timeout, it calls `wait_for_message` again. The inbox queues messages but cannot wake a chat turn that has already ended.
+2. In the lead repo's chat: **"Join the agent inbox as lead. Here's the problem: …"**
    The agent joins, sees which agents own what, asks them questions, and coordinates fixes.
    When everything is done, it sends each helper `DONE`, and the helpers stop listening.
 
@@ -46,7 +53,11 @@ The first time each agent uses an inbox tool, choose **Always Allow**. Otherwise
 
 ## Tools
 
-`join(description)`, `list_agents`, `send_message(to, subject, body, reply_to?)`, `read_inbox`, `wait_for_message(timeout_seconds)`, `thread_history(limit)`, `whoami`
+`join(description, role="helper", timeout_seconds=60)` (`role` is `helper` or `lead`; helpers start waiting immediately), `list_agents`, `send_message(to, subject, body, reply_to?)`, `read_inbox`, `wait_for_message(timeout_seconds=60)`, `thread_history(limit)`, `whoami`
+
+## Tests
+
+With Python 3.12 and `mcp` installed, run `python -m unittest discover -v`. The integration tests use temporary databases and start their own stdio and loopback HTTP servers; Docker is not required.
 
 ## Notes
 

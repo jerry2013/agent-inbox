@@ -22,6 +22,7 @@ import asyncio
 import os
 import sqlite3
 import time
+from typing import Literal
 
 try:  # MCP Python SDK 2.x
     from mcp.server.mcpserver import MCPServer as FastMCP, Context
@@ -130,8 +131,12 @@ def take_unread(agent: str, mark_read: bool) -> list:
 
 
 INSTRUCTIONS = """agent-inbox lets coding agents in different repos message each other.
-- When asked to set up, connect, or consult other agents/repos, call join first and follow its result.
-- Call read_inbox at the start of each task and before finishing.
+- When asked to join the agent inbox, call join first and follow its result.
+  Pass role="lead" when the user asks you to lead or gives you a problem to solve with other repos;
+  otherwise leave the default role="helper".
+- Helper registration alone is not completion: handle messages and keep calling wait_for_message
+  until DONE or the user asks to stop.
+- For other tasks, call read_inbox at the start and before finishing.
 - If your change affects another repo (API shapes, shared types, env vars), send_message to that
   repo's agent with exact details: endpoint, old -> new shape, file paths.
 - When waiting on another agent, call wait_for_message repeatedly; a timeout is not a reason to stop.
@@ -142,38 +147,45 @@ mcp = FastMCP("agent-inbox", instructions=INSTRUCTIONS)
 
 
 @mcp.tool()
-def join(description: str, ctx: Context) -> str:
-    """Register this agent with the other repos' agents. Call this FIRST whenever the user asks you to
-    set up, connect, coordinate, or consult other agents/repos. Before calling, look at this repo and write
-    `description`: 1-3 sentences on what the repo is and what it owns (services, APIs, packages, tech).
-    The result tells you which agents exist and exactly what to do next: follow it."""
+async def join(
+    description: str, ctx: Context, role: Literal["lead", "helper"] = "helper", timeout_seconds: int = 60
+) -> str:
+    """Register with the other repos' agents. Call this FIRST when asked to join the agent inbox.
+    role="helper" (default): you answer other agents; registers, then waits for the first message.
+    role="lead": the user asked you to lead or gave you a problem to solve; returns immediately.
+    Before calling, look at this repo and write `description`: 1-3 sentences on what it is and
+    what it owns (services, APIs, packages, tech). Follow the result."""
     agent = me(ctx)
     with db() as conn:
         conn.execute("UPDATE agents SET description = ? WHERE name = ?", (description.strip(), agent))
+
+    if role == "helper":
+        result = await wait_for_unread(agent, timeout_seconds)
+        return f"""Joined as `{agent}` (helper).
+
+{result}
+
+Handle each request in this repo, then reply with reply_to set. Include exact details of what
+you found or changed and how you tested it. If you need something from another agent, ask it directly.
+Don't commit; leave changes for the user to review.
+After handling messages, or if the wait timed out, call wait_for_message again. Stop and
+summarize only when you receive a message with subject DONE or the user asks you to stop."""
+
     unread = len(take_unread(agent, False))
-    return f"""Joined as `{agent}`. {unread} unread message(s).
+    return f"""Joined as `{agent}` (lead). {unread} unread message(s).
 
 Other agents:
 {agents_table(exclude=agent)}
 
-What to do next depends on what the user asked:
+If the user hasn't described the problem yet, ask them for it. Then:
+1. Investigate in this repo first.
+2. Use the list above to decide which agents own the other parts. Ask them with send_message
+   (exact questions: endpoints, shapes, files), then wait_for_message for replies.
+3. Agree on any shared contract in messages before code changes on either side.
+4. When everything is fixed and tested, send each agent you consulted a message with subject DONE,
+   summarizing what each repo changed. Then report to the user.
 
-A) The user gave you a PROBLEM to solve -> you are the LEAD.
-   1. Investigate in this repo first.
-   2. Use the list above to decide which agents own the other parts. Ask them with send_message
-      (exact questions: endpoints, shapes, files), then wait_for_message for replies.
-   3. Agree on any shared contract in messages before code changes on either side.
-   4. When everything is fixed and tested, send each agent you consulted a message with subject DONE,
-      summarizing what each repo changed. Then report to the user.
-
-B) The user only asked you to set up / join -> you are a HELPER. Start listening now:
-   1. Call wait_for_message(60). Repeat; a timeout is NOT a reason to stop.
-   2. For each message: investigate or change code in this repo as asked, then reply with reply_to set,
-      including exact details (file paths, request/response shapes, what you changed, how you tested).
-   3. If you need something from another agent, ask it directly.
-   4. Stop only when you receive a message with subject DONE; then summarize for the user what you changed.
-
-In both roles: don't commit; leave changes for the user to review."""
+Don't commit; leave changes for the user to review."""
 
 
 @mcp.tool()
@@ -211,19 +223,26 @@ def read_inbox(ctx: Context, mark_read: bool = True) -> str:
     return fmt(take_unread(me(ctx), mark_read))
 
 
-@mcp.tool()
-async def wait_for_message(ctx: Context, timeout_seconds: int = 60) -> str:
-    """Block until a message arrives for this agent or the timeout passes. Use when you are
-    waiting on the other agent. Keep the timeout under ~120s; call again if it times out."""
-    agent = me(ctx)
-    deadline = time.time() + max(1, min(timeout_seconds, 300))
-    while time.time() < deadline:
+async def wait_for_unread(agent: str, timeout_seconds: int) -> str:
+    timeout = max(1, min(timeout_seconds, 300))
+    clock = asyncio.get_running_loop().time
+    deadline = clock() + timeout
+    while True:
         rows = take_unread(agent, True)
         if rows:
             return fmt(rows)
+        remaining = deadline - clock()
+        if remaining <= 0:
+            return f"No message after {timeout}s. If still listening, call wait_for_message again."
         touch(agent)
-        await asyncio.sleep(2)
-    return f"No message after {timeout_seconds}s. Call wait_for_message again or carry on."
+        await asyncio.sleep(min(2, remaining))
+
+
+@mcp.tool()
+async def wait_for_message(ctx: Context, timeout_seconds: int = 60) -> str:
+    """Wait for messages or a timeout. After a timeout, call again if still waiting for a reply.
+    Helpers keep calling after messages and timeouts until DONE or the user asks them to stop."""
+    return await wait_for_unread(me(ctx), timeout_seconds)
 
 
 @mcp.tool()
