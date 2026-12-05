@@ -101,11 +101,15 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
 
                 self.assertFalse(setup.done(), "Helper returned before receiving a message")
                 await self.call(lead, "send_message", to="helper", subject="Question", body="Which API?")
-                self.assertIn("Subject: Question\n\nWhich API?", await asyncio.wait_for(setup, 5))
+                result = await asyncio.wait_for(setup, 5)
+                self.assertIn("post a visible update in the current chat", result)
+                self.assertIn("**Important**", result)
+                self.assertIn("Subject: Question\n\nWhich API?", result)
 
             self.assertEqual(await self.call(helper, "read_inbox"), "No new messages.")
             await self.call(lead, "send_message", to="helper", subject="DONE", body="All set.")
             result = await asyncio.wait_for(self.call(helper, "wait_for_message"), 5)
+            self.assertIn("**Important**", result)
             self.assertIn("Subject: DONE\n\nAll set.", result)
 
     async def test_timeout_tells_helper_to_keep_waiting(self):
@@ -116,6 +120,7 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("No message after 1s.", result)
             self.assertIn("call wait_for_message again", result)
             self.assertIn("subject DONE", result)
+            self.assertNotIn("**Important**", result)
 
     async def test_http_identity_and_authentication(self):
         async with http_server(self.db_path) as url:
@@ -149,6 +154,8 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.call(observer, "read_inbox"), "No new messages.")
 
             peek = await self.call(helper, "read_inbox", mark_read=False)
+            self.assertTrue(peek.startswith("Before acting"))
+            self.assertIn("**Important**", peek)
             self.assertIn(f"#{message_id} from lead", peek)
             self.assertIn("Subject: Question\n\nWhich API?", peek)
             self.assertEqual(await self.call(helper, "read_inbox"), peek)
@@ -157,7 +164,11 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
             await self.call(helper, "send_message", to="lead", subject="Answer", body="API v2", reply_to=message_id)
             answer = await self.call(lead, "read_inbox")
             self.assertIn(f"(reply to #{message_id})\nSubject: Answer\n\nAPI v2", answer)
+            question_text = peek.split("\n\n", 1)[1]
+            answer_text = answer.split("\n\n", 1)[1]
             for participant in (lead, helper):
-                self.assertEqual(await self.call(participant, "thread_history"), f"{peek}\n\n---\n\n{answer}")
-                self.assertEqual(await self.call(participant, "thread_history", limit=1), answer)
+                self.assertEqual(
+                    await self.call(participant, "thread_history"), f"{question_text}\n\n---\n\n{answer_text}"
+                )
+                self.assertEqual(await self.call(participant, "thread_history", limit=1), answer_text)
             self.assertEqual(await self.call(observer, "thread_history"), "No new messages.")

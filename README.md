@@ -51,6 +51,10 @@ There are two roles:
 
 The first time each agent uses an inbox tool, choose **Always Allow**. Otherwise you'll have to approve every 60-second wait.
 
+When a tool delivers inbox messages, it asks the receiving agent to post an **Important** update
+in its chat with the sender, subject, and a brief summary before acting. This includes `DONE`.
+It's a chat update, not a desktop notification, and depends on the agent following the instruction.
+
 ## Tools
 
 `join(description, role="helper", timeout_seconds=60)` (`role` is `helper` or `lead`; helpers start waiting immediately), `list_agents`, `send_message(to, subject, body, reply_to?)`, `read_inbox`, `wait_for_message(timeout_seconds=60)`, `thread_history(limit)`, `whoami`

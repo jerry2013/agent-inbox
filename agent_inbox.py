@@ -117,6 +117,17 @@ def fmt(rows) -> str:
     return "\n\n---\n\n".join(out)
 
 
+def format_received(rows: list[sqlite3.Row]) -> str:
+    if not rows:
+        return fmt(rows)
+    return (
+        "Before acting or calling another tool, post a visible update in the current chat for "
+        "the human. Label each message **Important** and include its sender, subject, and a "
+        "brief summary without quoting secrets. Do this for DONE messages too.\n\n"
+        f"{fmt(rows)}"
+    )
+
+
 def take_unread(agent: str, mark_read: bool) -> list:
     with db() as conn:
         rows = conn.execute(
@@ -220,7 +231,7 @@ def send_message(to: str, subject: str, body: str, ctx: Context, reply_to: int |
 @mcp.tool()
 def read_inbox(ctx: Context, mark_read: bool = True) -> str:
     """Return unread messages addressed to this agent (marks them read by default)."""
-    return fmt(take_unread(me(ctx), mark_read))
+    return format_received(take_unread(me(ctx), mark_read))
 
 
 async def wait_for_unread(agent: str, timeout_seconds: int) -> str:
@@ -230,7 +241,7 @@ async def wait_for_unread(agent: str, timeout_seconds: int) -> str:
     while True:
         rows = take_unread(agent, True)
         if rows:
-            return fmt(rows)
+            return format_received(rows)
         remaining = deadline - clock()
         if remaining <= 0:
             return f"No message after {timeout}s. If still listening, call wait_for_message again."
