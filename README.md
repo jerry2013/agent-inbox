@@ -44,10 +44,17 @@ There are two roles:
 - **Helper**: answers questions and makes changes in its own repo until it receives `DONE`.
 
 1. In each helper repo's chat: **"Join the agent inbox as helper."**
-   The agent describes its repo, registers itself, and waits for messages in the same tool call. After each message or timeout, it calls `wait_for_message` again. The inbox queues messages but cannot wake a chat turn that has already ended.
+   The agent describes its repo, registers itself, and waits for messages in the same tool call. It keeps calling `wait_for_message` until it receives `DONE` or you ask it to stop.
 2. In the lead repo's chat: **"Join the agent inbox as lead. Here's the problem: …"**
    The agent joins, sees which agents own what, asks them questions, and coordinates fixes.
    When everything is done, it sends each helper `DONE`, and the helpers stop listening.
+
+While listening, joined agents are instructed to use background tool calls if the chat client
+supports them; otherwise they keep the current turn open. On a dropped MCP connection, they
+retry `wait_for_message` with increasing delays (up to 30 seconds) under the same agent name.
+If the client needs a manual reconnect or reports an authentication or configuration error,
+the agent should tell you. The inbox queues messages while agents are away, but it cannot
+restart an ended chat turn or reconnect the client itself.
 
 The first time each agent uses an inbox tool, choose **Always Allow**. Otherwise you'll have to approve every 60-second wait.
 

@@ -141,16 +141,24 @@ def take_unread(agent: str, mark_read: bool) -> list:
     return rows
 
 
-INSTRUCTIONS = """agent-inbox lets coding agents in different repos message each other.
+LISTENING_INSTRUCTIONS = """Keep listening in the background if the chat client supports inbox
+tool calls there. Otherwise keep this chat turn active. Use one wait_for_message call at a time;
+after handling messages or a timeout, call wait_for_message again while still listening.
+If the MCP connection drops, retry wait_for_message with increasing delays (up to 30 seconds)
+using the same agent name. If the client requires a manual reconnect, or reports an authentication
+or configuration error, tell the user rather than retrying indefinitely."""
+
+
+INSTRUCTIONS = f"""agent-inbox lets coding agents in different repos message each other.
 - When asked to join the agent inbox, call join first and follow its result.
   Pass role="lead" when the user asks you to lead or gives you a problem to solve with other repos;
   otherwise leave the default role="helper".
 - Helper registration alone is not completion: handle messages and keep calling wait_for_message
   until DONE or the user asks to stop.
+- While a joined agent is listening: {LISTENING_INSTRUCTIONS}
 - For other tasks, call read_inbox at the start and before finishing.
 - If your change affects another repo (API shapes, shared types, env vars), send_message to that
   repo's agent with exact details: endpoint, old -> new shape, file paths.
-- When waiting on another agent, call wait_for_message repeatedly; a timeout is not a reason to stop.
 - Reply with reply_to set, and say exactly what you changed and how you tested it.
 - Agree on any shared contract in messages before changing code on either side."""
 
@@ -179,8 +187,9 @@ async def join(
 Handle each request in this repo, then reply with reply_to set. Include exact details of what
 you found or changed and how you tested it. If you need something from another agent, ask it directly.
 Don't commit; leave changes for the user to review.
-After handling messages, or if the wait timed out, call wait_for_message again. Stop and
-summarize only when you receive a message with subject DONE or the user asks you to stop."""
+Stop listening and summarize when you receive a message with subject DONE or the user asks you to stop.
+
+{LISTENING_INSTRUCTIONS}"""
 
     unread = len(take_unread(agent, False))
     return f"""Joined as `{agent}` (lead). {unread} unread message(s).
@@ -194,9 +203,11 @@ If the user hasn't described the problem yet, ask them for it. Then:
    (exact questions: endpoints, shapes, files), then wait_for_message for replies.
 3. Agree on any shared contract in messages before code changes on either side.
 4. When everything is fixed and tested, send each agent you consulted a message with subject DONE,
-   summarizing what each repo changed. Then report to the user.
+   summarizing what each repo changed. Then stop listening and report to the user.
 
-Don't commit; leave changes for the user to review."""
+Don't commit; leave changes for the user to review.
+
+{LISTENING_INSTRUCTIONS}"""
 
 
 @mcp.tool()
@@ -252,6 +263,7 @@ async def wait_for_unread(agent: str, timeout_seconds: int) -> str:
 @mcp.tool()
 async def wait_for_message(ctx: Context, timeout_seconds: int = 60) -> str:
     """Wait for messages or a timeout. After a timeout, call again if still waiting for a reply.
+    On a dropped connection, retry with backoff using the same agent name.
     Helpers keep calling after messages and timeouts until DONE or the user asks them to stop."""
     return await wait_for_unread(me(ctx), timeout_seconds)
 

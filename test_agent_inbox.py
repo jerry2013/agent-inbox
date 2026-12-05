@@ -90,6 +90,8 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
                 self.call(lead, "join", description="Lead repo.", role="lead", timeout_seconds=10), 1
             )
             self.assertIn("Joined as `lead` (lead)", joined)
+            self.assertIn("retry wait_for_message", joined)
+            self.assertIn("Then stop listening", joined)
 
             async with asyncio.TaskGroup() as tasks:
                 setup = tasks.create_task(
@@ -120,7 +122,21 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("No message after 1s.", result)
             self.assertIn("call wait_for_message again", result)
             self.assertIn("subject DONE", result)
+            self.assertIn("in the background if the chat client supports", result)
+            self.assertIn("using the same agent name", result)
+            self.assertIn("manual reconnect", result)
             self.assertNotIn("**Important**", result)
+
+    async def test_reconnected_helper_can_receive_queued_done_without_rejoining(self):
+        async with http_server(self.db_path) as url, http_inbox(url, agent="lead") as lead:
+            async with http_inbox(url, agent="helper") as helper:
+                await self.call(helper, "join", description="Helper repo.", timeout_seconds=1)
+
+            await self.call(lead, "send_message", to="helper", subject="DONE", body="All set.")
+            async with http_inbox(url, agent="helper") as helper:
+                result = await self.call(helper, "wait_for_message", timeout_seconds=1)
+                self.assertIn("Subject: DONE\n\nAll set.", result)
+                self.assertEqual(await self.call(helper, "read_inbox"), "No new messages.")
 
     async def test_http_identity_and_authentication(self):
         async with http_server(self.db_path) as url:
