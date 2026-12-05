@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""agent-inbox: a tiny MCP server that lets two (or more) coding agents message each other.
+
+Two ways to run it:
+
+  stdio (both agents on the same machine/filesystem): each agent launches its own copy;
+  identity comes from AGENT_NAME, and all copies share one SQLite file.
+
+  HTTP (agents in different environments, e.g. one in a dev container, one in WSL):
+      python3 agent_inbox.py --http --port 8765 --token SECRET
+  One server, many clients. Each client says who it is with the header
+  `X-Agent-Name: backend` (or `?agent=backend` in the URL) and authenticates with
+  `Authorization: Bearer SECRET` when a token is set.
+
+Env vars:
+  AGENT_NAME   stdio mode: this agent's name (default: name of the current folder)
+  INBOX_DB     path to the database (default: ~/.agent-inbox/inbox.db)
+  INBOX_TOKEN  HTTP mode: shared secret (same as --token)
+"""
+import argparse
+import asyncio
+import os
+import sqlite3
+import time
+
+try:  # MCP Python SDK 2.x
+    from mcp.server.mcpserver import MCPServer as FastMCP, Context
+except ImportError:  # MCP Python SDK 1.x
+    from mcp.server.fastmcp import FastMCP, Context
+
+DEFAULT_AGENT = os.environ.get("AGENT_NAME") or os.path.basename(os.getcwd())
+DB_PATH = os.path.expanduser(os.environ.get("INBOX_DB", "~/.agent-inbox/inbox.db"))
+TOKEN = os.environ.get("INBOX_TOKEN", "")
+os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+
+
+def db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS messages (
+            id        INTEGER PRIMARY KEY AUTOINCREMENT,
+            sender    TEXT NOT NULL,
+            recipient TEXT NOT NULL,
+            subject   TEXT NOT NULL,
+            body      TEXT NOT NULL,
+            reply_to  INTEGER,
+            created   REAL NOT NULL,
+            read      INTEGER NOT NULL DEFAULT 0
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS agents (
+            name        TEXT PRIMARY KEY,
+            description TEXT NOT NULL DEFAULT '',
+            last_seen   REAL NOT NULL
+        )"""
+    )
+    return conn
+
+
+ONLINE_SECONDS = 180
+
+
+def touch(agent: str) -> None:
+    """Record that an agent is active (used for the online/offline status in list_agents)."""
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO agents (name, last_seen) VALUES (?, ?) "
+            "ON CONFLICT(name) DO UPDATE SET last_seen = excluded.last_seen",
+            (agent, time.time()),
+        )
+
+
+def agents_table(exclude: str = "") -> str:
+    with db() as conn:
+        rows = conn.execute("SELECT * FROM agents WHERE name != ? ORDER BY name", (exclude,)).fetchall()
+    if not rows:
+        return "(no other agents have joined yet)"
+    now = time.time()
+    lines = []
+    for r in rows:
+        status = "online" if now - r["last_seen"] < ONLINE_SECONDS else f"offline (last seen {int((now - r['last_seen']) / 60)} min ago)"
+        lines.append(f"- {r['name']} [{status}]: {r['description'] or '(no description)'}")
+    return "\n".join(lines)
+
+
+def me(ctx: Context | None) -> str:
+    """Work out which agent is calling. Over HTTP: header or ?agent=; otherwise AGENT_NAME."""
+    request = None
+    try:
+        request = ctx.request_context.request if ctx else None
+    except Exception:
+        pass
+    if request is None or not hasattr(request, "headers"):
+        touch(DEFAULT_AGENT)
+        return DEFAULT_AGENT  # stdio
+    if TOKEN and request.headers.get("authorization", "") != f"Bearer {TOKEN}":
+        raise PermissionError("agent-inbox: missing or wrong Authorization token")
+    name = request.headers.get("x-agent-name") or request.query_params.get("agent")
+    if not name:
+        raise ValueError("agent-inbox: send an X-Agent-Name header (or ?agent=NAME) to say who you are")
+    touch(name)
+    return name
+
+
+def fmt(rows) -> str:
+    if not rows:
+        return "No new messages."
+    out = []
+    for r in rows:
+        stamp = time.strftime("%H:%M:%S", time.localtime(r["created"]))
+        reply = f" (reply to #{r['reply_to']})" if r["reply_to"] else ""
+        out.append(f"#{r['id']} from {r['sender']} at {stamp}{reply}\nSubject: {r['subject']}\n\n{r['body']}")
+    return "\n\n---\n\n".join(out)
+
+
+def take_unread(agent: str, mark_read: bool) -> list:
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM messages WHERE recipient = ? AND read = 0 ORDER BY id", (agent,)
+        ).fetchall()
+        if mark_read and rows:
+            conn.execute(
+                f"UPDATE messages SET read = 1 WHERE id IN ({','.join('?' * len(rows))})",
+                [r["id"] for r in rows],
+            )
+    return rows
+
+
+INSTRUCTIONS = """agent-inbox lets coding agents in different repos message each other.
+- When asked to set up, connect, or consult other agents/repos, call join first and follow its result.
+- Call read_inbox at the start of each task and before finishing.
+- If your change affects another repo (API shapes, shared types, env vars), send_message to that
+  repo's agent with exact details: endpoint, old -> new shape, file paths.
+- When waiting on another agent, call wait_for_message repeatedly; a timeout is not a reason to stop.
+- Reply with reply_to set, and say exactly what you changed and how you tested it.
+- Agree on any shared contract in messages before changing code on either side."""
+
+mcp = FastMCP("agent-inbox", instructions=INSTRUCTIONS)
+
+
+@mcp.tool()
+def join(description: str, ctx: Context) -> str:
+    """Register this agent with the other repos' agents. Call this FIRST whenever the user asks you to
+    set up, connect, coordinate, or consult other agents/repos. Before calling, look at this repo and write
+    `description`: 1-3 sentences on what the repo is and what it owns (services, APIs, packages, tech).
+    The result tells you which agents exist and exactly what to do next: follow it."""
+    agent = me(ctx)
+    with db() as conn:
+        conn.execute("UPDATE agents SET description = ? WHERE name = ?", (description.strip(), agent))
+    unread = len(take_unread(agent, False))
+    return f"""Joined as `{agent}`. {unread} unread message(s).
+
+Other agents:
+{agents_table(exclude=agent)}
+
+What to do next depends on what the user asked:
+
+A) The user gave you a PROBLEM to solve -> you are the LEAD.
+   1. Investigate in this repo first.
+   2. Use the list above to decide which agents own the other parts. Ask them with send_message
+      (exact questions: endpoints, shapes, files), then wait_for_message for replies.
+   3. Agree on any shared contract in messages before code changes on either side.
+   4. When everything is fixed and tested, send each agent you consulted a message with subject DONE,
+      summarizing what each repo changed. Then report to the user.
+
+B) The user only asked you to set up / join -> you are a HELPER. Start listening now:
+   1. Call wait_for_message(60). Repeat; a timeout is NOT a reason to stop.
+   2. For each message: investigate or change code in this repo as asked, then reply with reply_to set,
+      including exact details (file paths, request/response shapes, what you changed, how you tested).
+   3. If you need something from another agent, ask it directly.
+   4. Stop only when you receive a message with subject DONE; then summarize for the user what you changed.
+
+In both roles: don't commit; leave changes for the user to review."""
+
+
+@mcp.tool()
+def list_agents(ctx: Context) -> str:
+    """List the other agents (one per repo), what each repo owns, and whether it is online (listening)."""
+    agent = me(ctx)
+    return f"You are `{agent}`.\n\nOther agents:\n{agents_table(exclude=agent)}"
+
+
+@mcp.tool()
+def whoami(ctx: Context) -> str:
+    """Return this agent's name and the names of other agents that have used the inbox."""
+    agent = me(ctx)
+    with db() as conn:
+        names = {r[0] for r in conn.execute("SELECT sender FROM messages UNION SELECT recipient FROM messages")}
+    names.discard(agent)
+    return f"You are '{agent}'. Other known agents: {', '.join(sorted(names)) or '(none yet)'}"
+
+
+@mcp.tool()
+def send_message(to: str, subject: str, body: str, ctx: Context, reply_to: int | None = None) -> str:
+    """Send a message to another agent. Be specific: file paths, function names, API shapes."""
+    agent = me(ctx)
+    with db() as conn:
+        cur = conn.execute(
+            "INSERT INTO messages (sender, recipient, subject, body, reply_to, created) VALUES (?,?,?,?,?,?)",
+            (agent, to, subject, body, reply_to, time.time()),
+        )
+    return f"Sent message #{cur.lastrowid} to '{to}'."
+
+
+@mcp.tool()
+def read_inbox(ctx: Context, mark_read: bool = True) -> str:
+    """Return unread messages addressed to this agent (marks them read by default)."""
+    return fmt(take_unread(me(ctx), mark_read))
+
+
+@mcp.tool()
+async def wait_for_message(ctx: Context, timeout_seconds: int = 60) -> str:
+    """Block until a message arrives for this agent or the timeout passes. Use when you are
+    waiting on the other agent. Keep the timeout under ~120s; call again if it times out."""
+    agent = me(ctx)
+    deadline = time.time() + max(1, min(timeout_seconds, 300))
+    while time.time() < deadline:
+        rows = take_unread(agent, True)
+        if rows:
+            return fmt(rows)
+        touch(agent)
+        await asyncio.sleep(2)
+    return f"No message after {timeout_seconds}s. Call wait_for_message again or carry on."
+
+
+@mcp.tool()
+def thread_history(ctx: Context, limit: int = 20) -> str:
+    """Show the most recent messages to or from this agent, read or not, oldest first."""
+    agent = me(ctx)
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM messages WHERE sender = ? OR recipient = ? ORDER BY id DESC LIMIT ?",
+            (agent, agent, limit),
+        ).fetchall()
+    return fmt(list(reversed(rows)))
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--http", action="store_true", help="serve over HTTP instead of stdio")
+    ap.add_argument("--host", default="0.0.0.0", help="bind address in HTTP mode (default 0.0.0.0)")
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--token", default=TOKEN, help="shared secret clients must send as a Bearer token")
+    ap.add_argument("--check", metavar="URL", nargs="?", const="", help="exit 0 if a server answers at URL (default: this port on localhost)")
+    args = ap.parse_args()
+
+    if args.check is not None:
+        import sys, urllib.error, urllib.request
+        url = args.check or f"http://127.0.0.1:{args.port}/mcp"
+        try:
+            urllib.request.urlopen(url, timeout=2)
+        except urllib.error.HTTPError:
+            sys.exit(0)  # any HTTP status means the server is up
+        except Exception as e:
+            print(f"not reachable: {url} ({e})")
+            sys.exit(1)
+        sys.exit(0)
+
+    if not args.http:
+        mcp.run()
+    else:
+        TOKEN = args.token
+        if not TOKEN and args.host not in ("127.0.0.1", "localhost"):
+            print("warning: no --token set and listening beyond localhost; anyone who can reach the port can use it")
+        print(f"agent-inbox on http://{args.host}:{args.port}/mcp  (db: {DB_PATH})")
+        try:  # SDK 2.x
+            mcp.run(transport="streamable-http", host=args.host, port=args.port)
+        except TypeError:  # SDK 1.x
+            mcp.settings.host, mcp.settings.port = args.host, args.port
+            mcp.run(transport="streamable-http")

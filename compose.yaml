@@ -1,0 +1,12 @@
+services:
+  agent-inbox:
+    build: .
+    container_name: agent-inbox
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8765:8765"   # localhost only; dev containers reach it via host.docker.internal
+    volumes:
+      - data:/data
+
+volumes:
+  data:
