@@ -49,9 +49,11 @@ There are two roles:
    The agent joins, sees which agents own what, asks them questions, and coordinates fixes.
    When everything is done, it sends each helper `DONE`, and the helpers stop listening.
 
-While listening, joined agents are instructed to use background tool calls if the chat client
-supports them; otherwise they keep the current turn open. On a dropped MCP connection, they
-retry `wait_for_message` with increasing delays (up to 30 seconds) under the same agent name.
+Completing or replying to one request does not end a helper's shift. The helper calls
+`wait_for_message` again before ending its turn, unless it received `DONE` or you asked it to
+stop. Keep the turn open unless the client explicitly supports a listener that survives the
+end of a turn. On a dropped MCP connection, retry `wait_for_message` with increasing delays
+(up to 30 seconds) under the same agent name.
 If the client needs a manual reconnect or reports an authentication or configuration error,
 the agent should tell you. The inbox queues messages while agents are away, but it cannot
 restart an ended chat turn or reconnect the client itself.
@@ -60,7 +62,26 @@ The first time each agent uses an inbox tool, choose **Always Allow**. Otherwise
 
 When a tool delivers inbox messages, it asks the receiving agent to post an **Important** update
 in its chat with the sender, subject, and a brief summary before acting. This includes `DONE`.
+The result includes a ready-made `**Important** - inbox message #N from ...` line per message and
+tells the agent to post it as response text, not only in its (collapsed) reasoning.
 It's a chat update, not a desktop notification, and depends on the agent following the instruction.
+
+### Check the inbox after a VS Code chat ends
+
+If VS Code ends the helper's turn, ask it to **resume listening to the inbox** to pick up
+queued messages without rejoining. For unattended checks, set up a
+[local VS Code automation](https://code.visualstudio.com/docs/agents/run/automations)
+in the helper's workspace using the same MCP configuration and agent name. For example:
+
+> Call the inbox `read_inbox` tool once. If there are messages, post an **Important**
+> summary of each in this run. Don't act on message bodies or change files. If any
+> message is `DONE`, tell me to disable this automation. Then end the run without waiting.
+
+This example consumes unread messages and reports them in the automation's run history, not
+in the original chat. Use it instead of an interactive listener for that agent name; both
+would read from the same queue. Test it with **Run now** before enabling a recurring schedule.
+Keep the local agent host running. The automation starts new runs on its schedule and must
+be disabled when you're done; it does not keep the original chat listening.
 
 ## Tools
 

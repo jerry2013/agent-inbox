@@ -120,11 +120,16 @@ def fmt(rows) -> str:
 def format_received(rows: list[sqlite3.Row]) -> str:
     if not rows:
         return fmt(rows)
+    headers = "\n".join(
+        f"**Important** - inbox message #{r['id']} from `{r['sender']}`: {r['subject']}" for r in rows
+    )
     return (
         "Before acting or calling another tool, post a visible update in the current chat for "
-        "the human. Label each message **Important** and include its sender, subject, and a "
-        "brief summary without quoting secrets. Do this for DONE messages too.\n\n"
-        f"{fmt(rows)}"
+        "the human. Write it as your response text, not in your thinking or reasoning, which "
+        "the human does not see. For each message, copy its line below exactly and add a brief "
+        "summary after it, without quoting secrets. Do this for DONE messages too.\n\n"
+        f"{headers}\n\n---\n\n{fmt(rows)}\n\n---\n\n"
+        "Reminder: post the **Important** line(s) above as visible chat text before your next tool call."
     )
 
 
@@ -141,9 +146,14 @@ def take_unread(agent: str, mark_read: bool) -> list:
     return rows
 
 
-LISTENING_INSTRUCTIONS = """Keep listening in the background if the chat client supports inbox
-tool calls there. Otherwise keep this chat turn active. Use one wait_for_message call at a time;
-after handling messages or a timeout, call wait_for_message again while still listening.
+HELPER_CONTINUATION = (
+    "If you joined as a helper and haven't received DONE or been asked to stop, "
+    "call wait_for_message before ending this turn. Finishing or replying to one request "
+    "does not end your inbox shift."
+)
+LISTENING_INSTRUCTIONS = """Use one wait_for_message call at a time. Keep this chat turn active
+unless the client explicitly supports an inbox listener that survives the end of a turn.
+After handling messages or a timeout, call wait_for_message again while still listening.
 If the MCP connection drops, retry wait_for_message with increasing delays (up to 30 seconds)
 using the same agent name. If the client requires a manual reconnect, or reports an authentication
 or configuration error, tell the user rather than retrying indefinitely."""
@@ -236,7 +246,8 @@ def send_message(to: str, subject: str, body: str, ctx: Context, reply_to: int |
             "INSERT INTO messages (sender, recipient, subject, body, reply_to, created) VALUES (?,?,?,?,?,?)",
             (agent, to, subject, body, reply_to, time.time()),
         )
-    return f"Sent message #{cur.lastrowid} to '{to}'."
+    result = f"Sent message #{cur.lastrowid} to '{to}'."
+    return f"{result}\n\n{HELPER_CONTINUATION}" if reply_to is not None else result
 
 
 @mcp.tool()
@@ -252,10 +263,17 @@ async def wait_for_unread(agent: str, timeout_seconds: int) -> str:
     while True:
         rows = take_unread(agent, True)
         if rows:
-            return format_received(rows)
+            if any(row["subject"].strip().upper() == "DONE" for row in rows):
+                next_step = "If you joined as a helper, stop listening and summarize after handling this batch."
+            else:
+                next_step = HELPER_CONTINUATION
+            return f"{format_received(rows)}\n\n{next_step}"
         remaining = deadline - clock()
         if remaining <= 0:
-            return f"No message after {timeout}s. If still listening, call wait_for_message again."
+            return (
+                f"No message after {timeout}s. If still listening, call wait_for_message again.\n\n"
+                f"{HELPER_CONTINUATION}"
+            )
         touch(agent)
         await asyncio.sleep(min(2, remaining))
 

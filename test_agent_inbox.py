@@ -102,17 +102,29 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
                         await asyncio.sleep(0.05)
 
                 self.assertFalse(setup.done(), "Helper returned before receiving a message")
-                await self.call(lead, "send_message", to="helper", subject="Question", body="Which API?")
+                sent = await self.call(lead, "send_message", to="helper", subject="Question", body="Which API?")
+                question_id = int(sent.split("#", 1)[1].split()[0])
                 result = await asyncio.wait_for(setup, 5)
                 self.assertIn("post a visible update in the current chat", result)
                 self.assertIn("**Important**", result)
                 self.assertIn("Subject: Question\n\nWhich API?", result)
 
             self.assertEqual(await self.call(helper, "read_inbox"), "No new messages.")
+            reply = await self.call(
+                helper, "send_message", to="lead", subject="Answer", body="API v2", reply_to=question_id
+            )
+            self.assertIn("call wait_for_message before ending this turn", reply)
+            await self.call(lead, "send_message", to="helper", subject="Follow-up", body="Which endpoint?")
+            result = await asyncio.wait_for(self.call(helper, "wait_for_message"), 5)
+            self.assertIn("Subject: Follow-up\n\nWhich endpoint?", result)
+            self.assertIn("call wait_for_message before ending this turn", result)
+
             await self.call(lead, "send_message", to="helper", subject="DONE", body="All set.")
             result = await asyncio.wait_for(self.call(helper, "wait_for_message"), 5)
             self.assertIn("**Important**", result)
             self.assertIn("Subject: DONE\n\nAll set.", result)
+            self.assertIn("stop listening and summarize", result)
+            self.assertNotIn("call wait_for_message before ending this turn", result)
 
     async def test_timeout_tells_helper_to_keep_waiting(self):
         async with inbox("helper", self.db_path) as helper:
@@ -122,7 +134,7 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("No message after 1s.", result)
             self.assertIn("call wait_for_message again", result)
             self.assertIn("subject DONE", result)
-            self.assertIn("in the background if the chat client supports", result)
+            self.assertIn("Keep this chat turn active", result)
             self.assertIn("using the same agent name", result)
             self.assertIn("manual reconnect", result)
             self.assertNotIn("**Important**", result)
@@ -171,7 +183,9 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
 
             peek = await self.call(helper, "read_inbox", mark_read=False)
             self.assertTrue(peek.startswith("Before acting"))
-            self.assertIn("**Important**", peek)
+            self.assertIn("not in your thinking or reasoning", peek)
+            self.assertIn(f"**Important** - inbox message #{message_id} from `lead`: Question", peek)
+            self.assertTrue(peek.rstrip().endswith("before your next tool call."))
             self.assertIn(f"#{message_id} from lead", peek)
             self.assertIn("Subject: Question\n\nWhich API?", peek)
             self.assertEqual(await self.call(helper, "read_inbox"), peek)
@@ -180,8 +194,8 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
             await self.call(helper, "send_message", to="lead", subject="Answer", body="API v2", reply_to=message_id)
             answer = await self.call(lead, "read_inbox")
             self.assertIn(f"(reply to #{message_id})\nSubject: Answer\n\nAPI v2", answer)
-            question_text = peek.split("\n\n", 1)[1]
-            answer_text = answer.split("\n\n", 1)[1]
+            question_text = peek.split("\n\n---\n\n")[1]
+            answer_text = answer.split("\n\n---\n\n")[1]
             for participant in (lead, helper):
                 self.assertEqual(
                     await self.call(participant, "thread_history"), f"{question_text}\n\n---\n\n{answer_text}"
