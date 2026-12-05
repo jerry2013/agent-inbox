@@ -126,6 +126,19 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("stop listening and summarize", result)
             self.assertNotIn("call wait_for_message before ending this turn", result)
 
+    async def test_helper_join_reports_backlog_done_without_stopping(self):
+        async with inbox("lead", self.db_path) as lead, inbox("helper", self.db_path) as helper:
+            await self.call(lead, "send_message", to="helper", subject="DONE", body="Previous shift.")
+            await self.call(lead, "send_message", to="helper", subject="Question", body="Which API?")
+            result = await self.call(helper, "join", description="Helper repo.", timeout_seconds=1)
+            self.assertIn("**Important** - inbox message #1 from `lead`: DONE", result)
+            self.assertIn("Backlog DONE (#1) predates your latest helper join.", result)
+            self.assertIn("Subject: DONE\n\nPrevious shift.", result)
+            self.assertIn("Subject: Question\n\nWhich API?", result)
+            self.assertIn("call wait_for_message before ending this turn", result)
+            self.assertNotIn("stop listening and summarize after handling this batch", result)
+            self.assertEqual(await self.call(helper, "read_inbox"), "No new messages.")
+
     async def test_timeout_tells_helper_to_keep_waiting(self):
         async with inbox("helper", self.db_path) as helper:
             result = await asyncio.wait_for(
@@ -148,6 +161,7 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
             async with http_inbox(url, agent="helper") as helper:
                 result = await self.call(helper, "wait_for_message", timeout_seconds=1)
                 self.assertIn("Subject: DONE\n\nAll set.", result)
+                self.assertIn("stop listening and summarize", result)
                 self.assertEqual(await self.call(helper, "read_inbox"), "No new messages.")
 
     async def test_http_identity_and_authentication(self):

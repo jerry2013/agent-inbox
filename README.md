@@ -41,16 +41,16 @@ Add a `.mcp.json` at the root of each repo (the format the Copilot agent reads d
 There are two roles:
 
 - **Lead**: owns the problem, asks other agents questions, coordinates fixes, and sends `DONE` at the end.
-- **Helper**: answers questions and makes changes in its own repo until it receives `DONE`.
+- **Helper**: answers questions and makes changes in its own repo until it receives `DONE` for its current shift.
 
 1. In each helper repo's chat: **"Join the agent inbox as helper."**
-   The agent describes its repo, registers itself, and waits for messages in the same tool call. It keeps calling `wait_for_message` until it receives `DONE` or you ask it to stop.
+   The agent describes its repo, registers itself, and waits for messages in the same tool call. An explicit helper join starts a new shift: a `DONE` already in the queue is still shown, but does not stop the helper. Other queued messages are handled as usual.
 2. In the lead repo's chat: **"Join the agent inbox as lead. Here's the problem: …"**
    The agent joins, sees which agents own what, asks them questions, and coordinates fixes.
    When everything is done, it sends each helper `DONE`, and the helpers stop listening.
 
 Completing or replying to one request does not end a helper's shift. The helper calls
-`wait_for_message` again before ending its turn, unless it received `DONE` or you asked it to
+`wait_for_message` again before ending its turn, unless it received `DONE` queued after its latest helper join or you asked it to
 stop. Keep the turn open unless the client explicitly supports a listener that survives the
 end of a turn. On a dropped MCP connection, retry `wait_for_message` with increasing delays
 (up to 30 seconds) under the same agent name.
@@ -69,7 +69,8 @@ It's a chat update, not a desktop notification, and depends on the agent followi
 ### Check the inbox after a VS Code chat ends
 
 If VS Code ends the helper's turn, ask it to **resume listening to the inbox** to pick up
-queued messages without rejoining. For unattended checks, set up a
+queued messages without rejoining. This continues the same shift, so a `DONE` queued during the
+disconnect still stops the helper. For unattended checks, set up a
 [local VS Code automation](https://code.visualstudio.com/docs/agents/run/automations)
 in the helper's workspace using the same MCP configuration and agent name. For example:
 

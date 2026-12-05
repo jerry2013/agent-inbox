@@ -58,6 +58,12 @@ def db() -> sqlite3.Connection:
             last_seen   REAL NOT NULL
         )"""
     )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS helper_joins (
+            agent           TEXT PRIMARY KEY,
+            last_message_id INTEGER NOT NULL
+        )"""
+    )
     return conn
 
 
@@ -117,18 +123,28 @@ def fmt(rows) -> str:
     return "\n\n---\n\n".join(out)
 
 
+def is_done(row: sqlite3.Row) -> bool:
+    return row["subject"].strip().upper() == "DONE"
+
+
 def format_received(rows: list[sqlite3.Row]) -> str:
     if not rows:
         return fmt(rows)
     headers = "\n".join(
         f"**Important** - inbox message #{r['id']} from `{r['sender']}`: {r['subject']}" for r in rows
     )
+    stale_done = ", ".join(f"#{r['id']}" for r in rows if r["before_helper_join"] and is_done(r))
+    backlog_note = (
+        f"\n\nBacklog DONE ({stale_done}) predates your latest helper join. Report it, "
+        "but do not treat it as a stop signal for this shift."
+        if stale_done else ""
+    )
     return (
         "Before acting or calling another tool, post a visible update in the current chat for "
         "the human. Write it as your response text, not in your thinking or reasoning, which "
         "the human does not see. For each message, copy its line below exactly and add a brief "
         "summary after it, without quoting secrets. Do this for DONE messages too.\n\n"
-        f"{headers}\n\n---\n\n{fmt(rows)}\n\n---\n\n"
+        f"{headers}{backlog_note}\n\n---\n\n{fmt(rows)}\n\n---\n\n"
         "Reminder: post the **Important** line(s) above as visible chat text before your next tool call."
     )
 
@@ -136,7 +152,9 @@ def format_received(rows: list[sqlite3.Row]) -> str:
 def take_unread(agent: str, mark_read: bool) -> list:
     with db() as conn:
         rows = conn.execute(
-            "SELECT * FROM messages WHERE recipient = ? AND read = 0 ORDER BY id", (agent,)
+            "SELECT messages.*, COALESCE(messages.id <= helper_joins.last_message_id, 0) AS before_helper_join "
+            "FROM messages LEFT JOIN helper_joins ON helper_joins.agent = messages.recipient "
+            "WHERE recipient = ? AND read = 0 ORDER BY id", (agent,)
         ).fetchall()
         if mark_read and rows:
             conn.execute(
@@ -147,7 +165,7 @@ def take_unread(agent: str, mark_read: bool) -> list:
 
 
 HELPER_CONTINUATION = (
-    "If you joined as a helper and haven't received DONE or been asked to stop, "
+    "If you joined as a helper and haven't received DONE for this shift or been asked to stop, "
     "call wait_for_message before ending this turn. Finishing or replying to one request "
     "does not end your inbox shift."
 )
@@ -164,7 +182,7 @@ INSTRUCTIONS = f"""agent-inbox lets coding agents in different repos message eac
   Pass role="lead" when the user asks you to lead or gives you a problem to solve with other repos;
   otherwise leave the default role="helper".
 - Helper registration alone is not completion: handle messages and keep calling wait_for_message
-  until DONE or the user asks to stop.
+  until DONE for this shift or the user asks to stop. Report backlog DONE messages without stopping.
 - While a joined agent is listening: {LISTENING_INSTRUCTIONS}
 - For other tasks, call read_inbox at the start and before finishing.
 - If your change affects another repo (API shapes, shared types, env vars), send_message to that
@@ -187,6 +205,13 @@ async def join(
     agent = me(ctx)
     with db() as conn:
         conn.execute("UPDATE agents SET description = ? WHERE name = ?", (description.strip(), agent))
+        if role == "helper":
+            conn.execute(
+                "INSERT INTO helper_joins (agent, last_message_id) "
+                "VALUES (?, (SELECT COALESCE(MAX(id), 0) FROM messages)) "
+                "ON CONFLICT(agent) DO UPDATE SET last_message_id = excluded.last_message_id",
+                (agent,),
+            )
 
     if role == "helper":
         result = await wait_for_unread(agent, timeout_seconds)
@@ -197,7 +222,8 @@ async def join(
 Handle each request in this repo, then reply with reply_to set. Include exact details of what
 you found or changed and how you tested it. If you need something from another agent, ask it directly.
 Don't commit; leave changes for the user to review.
-Stop listening and summarize when you receive a message with subject DONE or the user asks you to stop.
+Stop listening and summarize when you receive a message with subject DONE queued after this join,
+or the user asks you to stop. Report any backlog DONE without treating it as a stop signal.
 
 {LISTENING_INSTRUCTIONS}"""
 
@@ -263,7 +289,7 @@ async def wait_for_unread(agent: str, timeout_seconds: int) -> str:
     while True:
         rows = take_unread(agent, True)
         if rows:
-            if any(row["subject"].strip().upper() == "DONE" for row in rows):
+            if any(is_done(row) and not row["before_helper_join"] for row in rows):
                 next_step = "If you joined as a helper, stop listening and summarize after handling this batch."
             else:
                 next_step = HELPER_CONTINUATION
@@ -282,7 +308,7 @@ async def wait_for_unread(agent: str, timeout_seconds: int) -> str:
 async def wait_for_message(ctx: Context, timeout_seconds: int = 60) -> str:
     """Wait for messages or a timeout. After a timeout, call again if still waiting for a reply.
     On a dropped connection, retry with backoff using the same agent name.
-    Helpers keep calling after messages and timeouts until DONE or the user asks them to stop."""
+    Helpers keep calling after messages and timeouts until DONE for this shift or the user asks them to stop."""
     return await wait_for_unread(me(ctx), timeout_seconds)
 
 
