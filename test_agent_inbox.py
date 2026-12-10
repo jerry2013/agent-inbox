@@ -109,22 +109,23 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("**Important**", result)
                 self.assertIn("Subject: Question\n\nWhich API?", result)
 
-            self.assertEqual(await self.call(helper, "read_inbox"), "No new messages.")
+            self.assertIn("No new messages.", await self.call(helper, "read_inbox"))
             reply = await self.call(
                 helper, "send_message", to="lead", subject="Answer", body="API v2", reply_to=question_id
             )
-            self.assertIn("call wait_for_message before ending this turn", reply)
+            self.assertIn("After any task, reply, empty inbox, or timeout", reply)
+            self.assertIn("call wait_for_message again. Do not end the turn", reply)
             await self.call(lead, "send_message", to="helper", subject="Follow-up", body="Which endpoint?")
             result = await asyncio.wait_for(self.call(helper, "wait_for_message"), 5)
             self.assertIn("Subject: Follow-up\n\nWhich endpoint?", result)
-            self.assertIn("call wait_for_message before ending this turn", result)
+            self.assertIn("call wait_for_message again. Do not end the turn", result)
 
             await self.call(lead, "send_message", to="helper", subject="DONE", body="All set.")
             result = await asyncio.wait_for(self.call(helper, "wait_for_message"), 5)
             self.assertIn("**Important**", result)
             self.assertIn("Subject: DONE\n\nAll set.", result)
             self.assertIn("stop listening and summarize", result)
-            self.assertNotIn("call wait_for_message before ending this turn", result)
+            self.assertNotIn("call wait_for_message again", result)
 
     async def test_helper_join_reports_backlog_done_without_stopping(self):
         async with inbox("lead", self.db_path) as lead, inbox("helper", self.db_path) as helper:
@@ -135,22 +136,64 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Backlog DONE (#1) predates your latest helper join.", result)
             self.assertIn("Subject: DONE\n\nPrevious shift.", result)
             self.assertIn("Subject: Question\n\nWhich API?", result)
-            self.assertIn("call wait_for_message before ending this turn", result)
-            self.assertNotIn("stop listening and summarize after handling this batch", result)
-            self.assertEqual(await self.call(helper, "read_inbox"), "No new messages.")
+            self.assertIn("call wait_for_message again. Do not end the turn", result)
+            self.assertNotIn("stop listening and summarize", result)
+            empty = await self.call(helper, "read_inbox")
+            self.assertIn("No new messages.", empty)
+            self.assertIn("call wait_for_message again. Do not end the turn", empty)
+
+            await self.call(lead, "send_message", to="helper", subject="DONE", body="Current shift.")
+            done = await self.call(helper, "read_inbox")
+            self.assertIn("Subject: DONE\n\nCurrent shift.", done)
+            self.assertIn("acknowledge it, then stop listening and summarize", done)
+            self.assertNotIn("call wait_for_message again", done)
 
     async def test_timeout_tells_helper_to_keep_waiting(self):
         async with inbox("helper", self.db_path) as helper:
+            tools = {tool.name: tool for tool in (await helper.list_tools()).tools}
+            for name in ("join", "wait_for_message"):
+                schema = tools[name].model_dump(by_alias=True)["inputSchema"]
+                self.assertEqual(schema["properties"]["timeout_seconds"]["default"], 300)
+
             result = await asyncio.wait_for(
                 self.call(helper, "join", description="Helper repo.", timeout_seconds=1), 5
             )
             self.assertIn("No message after 1s.", result)
             self.assertIn("call wait_for_message again", result)
-            self.assertIn("subject DONE", result)
-            self.assertIn("Keep this chat turn active", result)
+            self.assertIn("the lead sends DONE for this shift", result)
+            self.assertIn("Do not end the turn", result)
             self.assertIn("using the same agent name", result)
             self.assertIn("manual reconnect", result)
             self.assertNotIn("**Important**", result)
+
+            result = await asyncio.wait_for(self.call(helper, "wait_for_message", timeout_seconds=1), 5)
+            self.assertIn("No message after 1s.", result)
+            self.assertIn("call wait_for_message again", result)
+
+    async def test_linked_receipts_and_missing_receipt_guidance(self):
+        async with inbox("lead", self.db_path) as lead, inbox("helper", self.db_path) as helper:
+            sent = await self.call(lead, "send_message", to="helper", subject="DONE", body="All set.")
+            self.assertIn("Queued, not confirmed received.", sent)
+            self.assertIn("allow 15 seconds", sent)
+            self.assertIn("with timeout_seconds set to the time remaining", sent)
+            self.assertIn("check again if unrelated mail arrives", sent)
+            self.assertIn('remote agent "rejoin" under the same inbox name', sent)
+            self.assertIn("No new messages.", await self.call(lead, "read_inbox"))
+
+            message_id = int(sent.split("#", 1)[1].split()[0])
+            delivered = await self.call(helper, "wait_for_message", timeout_seconds=1)
+            self.assertIn(f"acknowledge receipt of #{message_id} before doing the work or stopping for DONE", delivered)
+            self.assertIn("stop listening and summarize", delivered)
+
+            ack = await self.call(
+                helper, "send_message", to="lead", subject="ACK", body="Received.", reply_to=message_id
+            )
+            self.assertNotIn("Queued, not confirmed received.", ack)
+            receipt = await self.call(lead, "wait_for_message", timeout_seconds=1)
+            self.assertIn("from helper at ", receipt)
+            self.assertIn(f"(reply to #{message_id})\nSubject: ACK\n\nReceived.", receipt)
+            self.assertIn("Never acknowledge an ACK.", receipt)
+            self.assertNotIn("acknowledge receipt of #", receipt)
 
     async def test_reconnected_helper_can_receive_queued_done_without_rejoining(self):
         async with http_server(self.db_path) as url, http_inbox(url, agent="lead") as lead:
@@ -162,7 +205,7 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
                 result = await self.call(helper, "wait_for_message", timeout_seconds=1)
                 self.assertIn("Subject: DONE\n\nAll set.", result)
                 self.assertIn("stop listening and summarize", result)
-                self.assertEqual(await self.call(helper, "read_inbox"), "No new messages.")
+                self.assertIn("No new messages.", await self.call(helper, "read_inbox"))
 
     async def test_http_identity_and_authentication(self):
         async with http_server(self.db_path) as url:
@@ -181,7 +224,7 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
                             to="query", subject="Unauthorized", body="This must not be delivered.",
                         )
             async with http_inbox(url, agent="query") as session:
-                self.assertEqual(await self.call(session, "read_inbox"), "No new messages.")
+                self.assertIn("No new messages.", await self.call(session, "read_inbox"))
 
     async def test_http_message_isolation_unread_state_and_reply_history(self):
         async with (
@@ -192,18 +235,18 @@ class InboxTests(unittest.IsolatedAsyncioTestCase):
         ):
             sent = await self.call(lead, "send_message", to="helper", subject="Question", body="Which API?")
             message_id = int(sent.split("#", 1)[1].split()[0])
-            self.assertEqual(await self.call(lead, "read_inbox"), "No new messages.")
-            self.assertEqual(await self.call(observer, "read_inbox"), "No new messages.")
+            self.assertIn("No new messages.", await self.call(lead, "read_inbox"))
+            self.assertIn("No new messages.", await self.call(observer, "read_inbox"))
 
             peek = await self.call(helper, "read_inbox", mark_read=False)
             self.assertTrue(peek.startswith("Before acting"))
             self.assertIn("not in your thinking or reasoning", peek)
             self.assertIn(f"**Important** - inbox message #{message_id} from `lead`: Question", peek)
-            self.assertTrue(peek.rstrip().endswith("before your next tool call."))
+            self.assertIn("before your next tool call.", peek)
             self.assertIn(f"#{message_id} from lead", peek)
             self.assertIn("Subject: Question\n\nWhich API?", peek)
             self.assertEqual(await self.call(helper, "read_inbox"), peek)
-            self.assertEqual(await self.call(helper, "read_inbox"), "No new messages.")
+            self.assertIn("No new messages.", await self.call(helper, "read_inbox"))
 
             await self.call(helper, "send_message", to="lead", subject="Answer", body="API v2", reply_to=message_id)
             answer = await self.call(lead, "read_inbox")

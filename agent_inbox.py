@@ -68,6 +68,8 @@ def db() -> sqlite3.Connection:
 
 
 ONLINE_SECONDS = 180
+DEFAULT_WAIT_SECONDS = 300
+ACK_WAIT_SECONDS = 15
 
 
 def touch(agent: str) -> None:
@@ -127,6 +129,10 @@ def is_done(row: sqlite3.Row) -> bool:
     return row["subject"].strip().upper() == "DONE"
 
 
+def is_ack(subject: str) -> bool:
+    return subject.strip().upper() == "ACK"
+
+
 def format_received(rows: list[sqlite3.Row]) -> str:
     if not rows:
         return fmt(rows)
@@ -139,14 +145,33 @@ def format_received(rows: list[sqlite3.Row]) -> str:
         "but do not treat it as a stop signal for this shift."
         if stale_done else ""
     )
+    ack_ids = ", ".join(f"#{r['id']}" for r in rows if not is_ack(r["subject"]))
+    ack_note = (
+        f"After posting the visible update, acknowledge receipt of {ack_ids} before doing the "
+        "work or stopping for DONE: for each ID, call send_message to the original sender with "
+        'subject ACK, body "Received.", and reply_to set to that ID. An ACK confirms receipt, '
+        "not completion. Never acknowledge an ACK.\n\n"
+        if ack_ids else "These are receipts only. Never acknowledge an ACK.\n\n"
+    )
     return (
         "Before acting or calling another tool, post a visible update in the current chat for "
         "the human. Write it as your response text, not in your thinking or reasoning, which "
         "the human does not see. For each message, copy its line below exactly and add a brief "
         "summary after it, without quoting secrets. Do this for DONE messages too.\n\n"
         f"{headers}{backlog_note}\n\n---\n\n{fmt(rows)}\n\n---\n\n"
+        f"{ack_note}"
         "Reminder: post the **Important** line(s) above as visible chat text before your next tool call."
     )
+
+
+def helper_next_step(rows: list[sqlite3.Row]) -> str:
+    if any(is_done(row) and not row["before_helper_join"] for row in rows):
+        return (
+            "If you're on a helper shift and this DONE is from your lead, acknowledge it, "
+            "then stop listening and summarize after handling this batch. Otherwise, follow your "
+            "normal inbox instructions."
+        )
+    return HELPER_CONTINUATION
 
 
 def take_unread(agent: str, mark_read: bool) -> list:
@@ -165,28 +190,39 @@ def take_unread(agent: str, mark_read: bool) -> list:
 
 
 HELPER_CONTINUATION = (
-    "If you joined as a helper and haven't received DONE for this shift or been asked to stop, "
-    "call wait_for_message before ending this turn. Finishing or replying to one request "
-    "does not end your inbox shift."
+    "If you're on a helper shift in this chat, stay connected until the human stops you or "
+    "the lead sends DONE for this shift. After any task, reply, empty inbox, or timeout, "
+    "post any update as progress, then call wait_for_message again. Do not end the turn "
+    "or wait for the human to prompt you again. If your shift has ended, do not resume waiting."
 )
-LISTENING_INSTRUCTIONS = """Use one wait_for_message call at a time. Keep this chat turn active
-unless the client explicitly supports an inbox listener that survives the end of a turn.
-After handling messages or a timeout, call wait_for_message again while still listening.
+LISTENING_INSTRUCTIONS = """Use one wait_for_message call at a time.
 If the MCP connection drops, retry wait_for_message with increasing delays (up to 30 seconds)
 using the same agent name. If the client requires a manual reconnect, or reports an authentication
 or configuration error, tell the user rather than retrying indefinitely."""
+
+RECEIPT_INSTRUCTIONS = f"""After sending a non-ACK message, track its ID and allow {ACK_WAIT_SECONDS} seconds
+from sending for an ACK or substantive reply from the recipient with reply_to set to that ID.
+Call wait_for_message with timeout_seconds set to the time remaining until the earliest
+pending receipt deadline, not the default long wait (check again if unrelated mail arrives).
+If neither arrives by the deadline, visibly tell the user which agent and message ID are
+unconfirmed: the remote agent is likely offline or no longer listening, but the message may
+just be delayed. Ask the human to have the remote agent "rejoin" under the same inbox name.
+Do not assume delivery failed or resend automatically. If you are a helper, keep listening
+after reporting the missing receipt unless your shift has ended."""
 
 
 INSTRUCTIONS = f"""agent-inbox lets coding agents in different repos message each other.
 - When asked to join the agent inbox, call join first and follow its result.
   Pass role="lead" when the user asks you to lead or gives you a problem to solve with other repos;
   otherwise leave the default role="helper".
-- Helper registration alone is not completion: handle messages and keep calling wait_for_message
-  until DONE for this shift or the user asks to stop. Report backlog DONE messages without stopping.
+- {HELPER_CONTINUATION} Report backlog DONE messages without stopping.
 - While a joined agent is listening: {LISTENING_INSTRUCTIONS}
-- For other tasks, call read_inbox at the start and before finishing.
+- If you have not joined as a helper, use read_inbox for one-off checks as needed.
 - If your change affects another repo (API shapes, shared types, env vars), send_message to that
   repo's agent with exact details: endpoint, old -> new shape, file paths.
+- After posting the visible chat update, acknowledge each received non-ACK message, including
+  DONE, via send_message with subject ACK and reply_to set to the original ID. Never ACK an ACK.
+- {RECEIPT_INSTRUCTIONS}
 - Reply with reply_to set, and say exactly what you changed and how you tested it.
 - Agree on any shared contract in messages before changing code on either side."""
 
@@ -195,7 +231,8 @@ mcp = FastMCP("agent-inbox", instructions=INSTRUCTIONS)
 
 @mcp.tool()
 async def join(
-    description: str, ctx: Context, role: Literal["lead", "helper"] = "helper", timeout_seconds: int = 60
+    description: str, ctx: Context, role: Literal["lead", "helper"] = "helper",
+    timeout_seconds: int = DEFAULT_WAIT_SECONDS,
 ) -> str:
     """Register with the other repos' agents. Call this FIRST when asked to join the agent inbox.
     role="helper" (default): you answer other agents; registers, then waits for the first message.
@@ -222,8 +259,6 @@ async def join(
 Handle each request in this repo, then reply with reply_to set. Include exact details of what
 you found or changed and how you tested it. If you need something from another agent, ask it directly.
 Don't commit; leave changes for the user to review.
-Stop listening and summarize when you receive a message with subject DONE queued after this join,
-or the user asks you to stop. Report any backlog DONE without treating it as a stop signal.
 
 {LISTENING_INSTRUCTIONS}"""
 
@@ -239,7 +274,8 @@ If the user hasn't described the problem yet, ask them for it. Then:
    (exact questions: endpoints, shapes, files), then wait_for_message for replies.
 3. Agree on any shared contract in messages before code changes on either side.
 4. When everything is fixed and tested, send each agent you consulted a message with subject DONE,
-   summarizing what each repo changed. Then stop listening and report to the user.
+   summarizing what each repo changed. Check for receipts using the {ACK_WAIT_SECONDS}-second deadline
+   for each DONE. Then stop listening and report to the user.
 
 Don't commit; leave changes for the user to review.
 
@@ -273,31 +309,30 @@ def send_message(to: str, subject: str, body: str, ctx: Context, reply_to: int |
             (agent, to, subject, body, reply_to, time.time()),
         )
     result = f"Sent message #{cur.lastrowid} to '{to}'."
-    return f"{result}\n\n{HELPER_CONTINUATION}" if reply_to is not None else result
+    if not is_ack(subject):
+        result += f"\n\nQueued, not confirmed received.\n{RECEIPT_INSTRUCTIONS}"
+    return f"{result}\n\n{HELPER_CONTINUATION}"
 
 
 @mcp.tool()
 def read_inbox(ctx: Context, mark_read: bool = True) -> str:
     """Return unread messages addressed to this agent (marks them read by default)."""
-    return format_received(take_unread(me(ctx), mark_read))
+    rows = take_unread(me(ctx), mark_read)
+    return f"{format_received(rows)}\n\n{helper_next_step(rows)}"
 
 
 async def wait_for_unread(agent: str, timeout_seconds: int) -> str:
-    timeout = max(1, min(timeout_seconds, 300))
+    timeout = max(1, min(timeout_seconds, DEFAULT_WAIT_SECONDS))
     clock = asyncio.get_running_loop().time
     deadline = clock() + timeout
     while True:
         rows = take_unread(agent, True)
         if rows:
-            if any(is_done(row) and not row["before_helper_join"] for row in rows):
-                next_step = "If you joined as a helper, stop listening and summarize after handling this batch."
-            else:
-                next_step = HELPER_CONTINUATION
-            return f"{format_received(rows)}\n\n{next_step}"
+            return f"{format_received(rows)}\n\n{helper_next_step(rows)}"
         remaining = deadline - clock()
         if remaining <= 0:
             return (
-                f"No message after {timeout}s. If still listening, call wait_for_message again.\n\n"
+                f"No message after {timeout}s.\n\n"
                 f"{HELPER_CONTINUATION}"
             )
         touch(agent)
@@ -305,10 +340,10 @@ async def wait_for_unread(agent: str, timeout_seconds: int) -> str:
 
 
 @mcp.tool()
-async def wait_for_message(ctx: Context, timeout_seconds: int = 60) -> str:
-    """Wait for messages or a timeout. After a timeout, call again if still waiting for a reply.
-    On a dropped connection, retry with backoff using the same agent name.
-    Helpers keep calling after messages and timeouts until DONE for this shift or the user asks them to stop."""
+async def wait_for_message(ctx: Context, timeout_seconds: int = DEFAULT_WAIT_SECONDS) -> str:
+    """Wait for messages or a timeout. On a helper shift, call again after every task,
+    reply, or timeout until the lead sends DONE for this shift or the human stops you.
+    On a dropped connection, retry with backoff using the same agent name."""
     return await wait_for_unread(me(ctx), timeout_seconds)
 
 

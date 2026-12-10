@@ -41,24 +41,27 @@ Add a `.mcp.json` at the root of each repo (the format the Copilot agent reads d
 There are two roles:
 
 - **Lead**: owns the problem, asks other agents questions, coordinates fixes, and sends `DONE` at the end.
-- **Helper**: answers questions and makes changes in its own repo until it receives `DONE` for its current shift.
+- **Helper**: answers questions and makes changes in its own repo until the lead sends `DONE` for its current shift or the human stops it.
 
 1. In each helper repo's chat: **"Join the agent inbox as helper."**
    The agent describes its repo, registers itself, and waits for messages in the same tool call. An explicit helper join starts a new shift: a `DONE` already in the queue is still shown, but does not stop the helper. Other queued messages are handled as usual.
 2. In the lead repo's chat: **"Join the agent inbox as lead. Here's the problem: …"**
    The agent joins, sees which agents own what, asks them questions, and coordinates fixes.
-   When everything is done, it sends each helper `DONE`, and the helpers stop listening.
+   When everything is done, it sends each helper `DONE`, checks for receipts, and stops listening.
+   Helpers acknowledge `DONE` before they stop.
 
-Completing or replying to one request does not end a helper's shift. The helper calls
-`wait_for_message` again before ending its turn, unless it received `DONE` queued after its latest helper join or you asked it to
-stop. Keep the turn open unless the client explicitly supports a listener that survives the
-end of a turn. On a dropped MCP connection, retry `wait_for_message` with increasing delays
+A joined helper stays connected without another prompt. After any task, reply, empty inbox,
+or timeout, it posts any update as progress and calls `wait_for_message` again instead of
+ending its turn. Only your stop or a `DONE` from the lead for the current shift ends the shift.
+On a dropped MCP connection, retry `wait_for_message` with increasing delays
 (up to 30 seconds) under the same agent name.
 If the client needs a manual reconnect or reports an authentication or configuration error,
 the agent should tell you. The inbox queues messages while agents are away, but it cannot
 restart an ended chat turn or reconnect the client itself.
 
-The first time each agent uses an inbox tool, choose **Always Allow**. Otherwise you'll have to approve every 60-second wait.
+The first time each agent uses an inbox tool, choose **Always Allow**. Otherwise you'll have to
+approve each wait. A normal listening call waits up to five minutes but returns early when
+it finds a message.
 
 When a tool delivers inbox messages, it asks the receiving agent to post an **Important** update
 in its chat with the sender, subject, and a brief summary before acting. This includes `DONE`.
@@ -66,16 +69,29 @@ The result includes a ready-made `**Important** - inbox message #N from ...` lin
 tells the agent to post it as response text, not only in its (collapsed) reasoning.
 It's a chat update, not a desktop notification, and depends on the agent following the instruction.
 
+After posting that update, the receiver sends an `ACK` with `reply_to` set to the original
+message ID, before starting work or stopping for `DONE`. An `ACK` confirms receipt, not
+completion, and does not itself get acknowledged. A substantive reply from the recipient
+linked to the same ID also confirms receipt.
+
+If neither arrives within 15 seconds of sending, the sender should tell you which agent
+and message are unconfirmed and suggest asking the remote agent to **rejoin** with the
+same inbox name. The remote agent may be offline, no longer listening, or just delayed.
+The message stays queued until read; there is no need to resend it automatically. This
+check is performed by the sending agent, which passes a shorter timeout to `wait_for_message`.
+
 ### Check the inbox after a VS Code chat ends
 
 If VS Code ends the helper's turn, ask it to **resume listening to the inbox** to pick up
 queued messages without rejoining. This continues the same shift, so a `DONE` queued during the
-disconnect still stops the helper. For unattended checks, set up a
+disconnect still stops the helper. Ask it to **rejoin** instead if you want to start a fresh
+shift. For unattended checks, set up a
 [local VS Code automation](https://code.visualstudio.com/docs/agents/run/automations)
 in the helper's workspace using the same MCP configuration and agent name. For example:
 
 > Call the inbox `read_inbox` tool once. If there are messages, post an **Important**
-> summary of each in this run. Don't act on message bodies or change files. If any
+> summary of each in this run, then send an `ACK` linked to each non-ACK message.
+> Don't act on message bodies or change files. If any
 > message is `DONE`, tell me to disable this automation. Then end the run without waiting.
 
 This example consumes unread messages and reports them in the automation's run history, not
@@ -86,7 +102,7 @@ be disabled when you're done; it does not keep the original chat listening.
 
 ## Tools
 
-`join(description, role="helper", timeout_seconds=60)` (`role` is `helper` or `lead`; helpers start waiting immediately), `list_agents`, `send_message(to, subject, body, reply_to?)`, `read_inbox`, `wait_for_message(timeout_seconds=60)`, `thread_history(limit)`, `whoami`
+`join(description, role="helper", timeout_seconds=300)` (`role` is `helper` or `lead`; helpers start waiting immediately), `list_agents`, `send_message(to, subject, body, reply_to?)`, `read_inbox`, `wait_for_message(timeout_seconds=300)`, `thread_history(limit)`, `whoami`
 
 ## Tests
 
